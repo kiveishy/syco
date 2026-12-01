@@ -75,21 +75,31 @@ class ClaudeCLI:
         self.workdir = Path(tempfile.gettempdir()) / "syco_cli_cwd"
         self.workdir.mkdir(exist_ok=True)
 
-    def complete(self, system: str, messages: list[dict], max_tokens: int = 16000) -> LLMResult:
+    def _cmd(self, system: str, output_format: str) -> list[str]:
         cmd = [
             self.exe, "-p",
             "--system-prompt", system,
-            "--tools", "",
+            "--tools", "",                                   # no tools at all: no web search/fetch, no files
+            "--disallowedTools", "WebSearch,WebFetch",       # belt and braces
             "--strict-mcp-config",
             "--no-session-persistence",
-            "--output-format", "json",
             "--model", self.model,
+            "--effort", config.LLM_EFFORT,
+            "--output-format", output_format,
         ]
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}  # allow running from inside a Claude Code session
+        if output_format == "stream-json":
+            cmd += ["--include-partial-messages", "--verbose"]
+        return cmd
+
+    @staticmethod
+    def _env() -> dict:
+        return {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}  # allow running from inside a Claude Code session
+
+    def complete(self, system: str, messages: list[dict], max_tokens: int = 16000) -> LLMResult:
         try:
             proc = subprocess.run(
-                cmd, input=_transcript(messages), capture_output=True, text=True, encoding="utf-8",
-                cwd=self.workdir, env=env, timeout=config.LLM_TIMEOUT_S,
+                self._cmd(system, "json"), input=_transcript(messages), capture_output=True, text=True,
+                encoding="utf-8", cwd=self.workdir, env=self._env(), timeout=config.LLM_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
             return LLMResult("", "error", self.model, "Claude CLI timed out")
@@ -102,10 +112,36 @@ class ClaudeCLI:
         return LLMResult(data.get("result", ""), data.get("stop_reason") or "end_turn", self.model)
 
     def stream(self, system: str, messages: list[dict], max_tokens: int = 16000) -> Iterator[str]:
-        res = self.complete(system, messages, max_tokens)
-        if res.error:
-            raise RuntimeError(res.error)
-        yield res.text
+        """Yield text as Claude writes it (stream-json events from the CLI)."""
+        proc = subprocess.Popen(
+            self._cmd(system, "stream-json"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", cwd=self.workdir, env=self._env(),
+        )
+        proc.stdin.write(_transcript(messages))
+        proc.stdin.close()
+        got_text = False
+        try:
+            for line in proc.stdout:
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if ev.get("type") == "stream_event":
+                    delta = ev.get("event", {}).get("delta", {})
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        got_text = True
+                        yield delta["text"]
+                elif ev.get("type") == "result":
+                    if ev.get("is_error"):
+                        raise RuntimeError(ev.get("result") or "Claude CLI error")
+                    if not got_text and ev.get("result"):  # no partial events: fall back to the final text
+                        yield ev["result"]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        if proc.returncode not in (0, None) and not got_text:
+            raise RuntimeError((proc.stderr.read() or "Claude CLI failed")[:2000])
 
 
 # ---------------------------------------------------------------------------

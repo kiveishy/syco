@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import sys
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -20,6 +21,11 @@ st.markdown("""
 <style>
 [data-testid="stChatMessage"] p, [data-testid="stChatMessage"] li,
 [data-testid="stExpander"] p, .src-text { unicode-bidi: plaintext; text-align: start; }
+/* headings inside answers render at normal text size */
+[data-testid="stChatMessage"] h1, [data-testid="stChatMessage"] h2, [data-testid="stChatMessage"] h3,
+[data-testid="stChatMessage"] h4, [data-testid="stChatMessage"] h5, [data-testid="stChatMessage"] h6 {
+  font-size: 1rem !important; font-weight: 600; line-height: 1.6; padding: .4rem 0 0 0; margin: 0;
+  unicode-bidi: plaintext; text-align: start; }
 .src-text { white-space: pre-wrap; font-size: 0.9rem; border-inline-start: 3px solid #ccc; padding-inline-start: .6rem; }
 </style>
 """, unsafe_allow_html=True)
@@ -101,14 +107,17 @@ if question:
             answer = f"Found {len(srcs)} passages (retrieval-only mode)." if srcs else "No passages found."
             st.markdown(answer)
         else:
-            with st.spinner("Searching the library and asking Claude…"):
-                turn = chat.ask(question, history, llm(), selected or None)
-                srcs = turn.sources
-                try:
-                    answer = st.write_stream(turn.answer_stream)
-                except Exception as e:  # noqa: BLE001
-                    answer = f"⚠️ LLM error: {e}"
-                    st.error(answer)
+            t0 = time.time()
+            with st.spinner("Searching the library…"):
+                turn = chat.ask(question, history, llm(), selected or None)  # retrieval runs here
+            t_search = time.time() - t0
+            srcs = turn.sources
+            try:
+                answer = st.write_stream(turn.answer_stream)  # Claude's text appears as it is written
+            except Exception as e:  # noqa: BLE001
+                answer = f"⚠️ LLM error: {e}"
+                st.error(answer)
+            st.caption(f"search {t_search:.1f}s · answer {time.time() - t0 - t_search:.1f}s")
         src_dicts = [{"n": s.n, "label": s.label, "score": s.score, "matched": s.matched, "text": s.text} for s in srcs]
         show_sources(src_dicts)
     st.session_state.messages.append({"role": "assistant", "content": answer if isinstance(answer, str) else str(answer),
